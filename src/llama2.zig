@@ -9,6 +9,7 @@
 //            rms_ffn_weight, w1, w2, w3, rms_final_weight, freq_cis_real, freq_cis_imag, wcls
 
 const std = @import("std");
+const builtin = @import("builtin");
 const simd = @import("simd.zig");
 const gguf_mod = @import("gguf.zig");
 const int8 = @import("int8_matmul.zig");
@@ -132,6 +133,7 @@ pub const RunState = struct {
 // ── RMS Normalization ────────────────────────────────────────────
 
 fn rmsNorm(out: []f32, x: []const f32, weight: []const f32) void {
+    @setFloatMode(.optimized);
     const n = x.len;
     var ss: f32 = 0;
     for (x) |v| ss += v * v;
@@ -142,6 +144,7 @@ fn rmsNorm(out: []f32, x: []const f32, weight: []const f32) void {
 // ── Softmax ──────────────────────────────────────────────────────
 
 fn softmax(x: []f32) void {
+    @setFloatMode(.optimized);
     var max_val: f32 = x[0];
     for (x[1..]) |v| if (v > max_val) { max_val = v; };
     var sum: f32 = 0;
@@ -154,43 +157,37 @@ fn softmax(x: []f32) void {
 
 // ── Matrix-Vector Multiply (SIMD-accelerated) ────────────────────
 
-/// SIMD dot product of a single row — 8-way unrolled for maximum ILP.
+/// Vector width for the target: 4 on NEON and SSE, 8 on AVX2, up to 16 on AVX-512.
+const dot_width: usize = @min(std.simd.suggestVectorLength(f32) orelse 4, 8);
+
+/// True when the CPU fuses multiply-add. Without it, @mulAdd falls back to slow software.
+const has_fma = switch (builtin.cpu.arch) {
+    .x86_64 => std.Target.x86.featureSetHas(builtin.cpu.features, .fma),
+    .aarch64 => true,
+    else => false,
+};
+
+inline fn mulAcc(acc: @Vector(dot_width, f32), a: @Vector(dot_width, f32), b: @Vector(dot_width, f32)) @Vector(dot_width, f32) {
+    return if (has_fma) @mulAdd(@Vector(dot_width, f32), a, b, acc) else acc + a * b;
+}
+
+/// SIMD dot product of a single row, 8 accumulators of the target's vector width.
 fn dotRow(row: []const f32, x: []const f32, n: usize) f32 {
-    const V = 4;
-    // 8 accumulators to maximize instruction-level parallelism
-    // M1 can issue 4 FMLA per cycle with enough independent accumulators
-    var a0: @Vector(V, f32) = @splat(0);
-    var a1: @Vector(V, f32) = @splat(0);
-    var a2: @Vector(V, f32) = @splat(0);
-    var a3: @Vector(V, f32) = @splat(0);
-    var a4: @Vector(V, f32) = @splat(0);
-    var a5: @Vector(V, f32) = @splat(0);
-    var a6: @Vector(V, f32) = @splat(0);
-    var a7: @Vector(V, f32) = @splat(0);
+    @setFloatMode(.optimized);
+    const V = dot_width;
+    var acc: [8]@Vector(V, f32) = @splat(@as(@Vector(V, f32), @splat(0)));
     var j: usize = 0;
 
-    // Process 32 floats per iteration (8 × 4-wide FMLA)
-    while (j + 32 <= n) : (j += 32) {
-        a0 += @as(@Vector(V, f32), row[j..][0..4].*) * @as(@Vector(V, f32), x[j..][0..4].*);
-        a1 += @as(@Vector(V, f32), row[j + 4 ..][0..4].*) * @as(@Vector(V, f32), x[j + 4 ..][0..4].*);
-        a2 += @as(@Vector(V, f32), row[j + 8 ..][0..4].*) * @as(@Vector(V, f32), x[j + 8 ..][0..4].*);
-        a3 += @as(@Vector(V, f32), row[j + 12 ..][0..4].*) * @as(@Vector(V, f32), x[j + 12 ..][0..4].*);
-        a4 += @as(@Vector(V, f32), row[j + 16 ..][0..4].*) * @as(@Vector(V, f32), x[j + 16 ..][0..4].*);
-        a5 += @as(@Vector(V, f32), row[j + 20 ..][0..4].*) * @as(@Vector(V, f32), x[j + 20 ..][0..4].*);
-        a6 += @as(@Vector(V, f32), row[j + 24 ..][0..4].*) * @as(@Vector(V, f32), x[j + 24 ..][0..4].*);
-        a7 += @as(@Vector(V, f32), row[j + 28 ..][0..4].*) * @as(@Vector(V, f32), x[j + 28 ..][0..4].*);
+    while (j + 8 * V <= n) : (j += 8 * V) {
+        inline for (0..8) |k| {
+            acc[k] = mulAcc(acc[k], row[j + k * V ..][0..V].*, x[j + k * V ..][0..V].*);
+        }
     }
+    var tail: @Vector(V, f32) = @splat(0);
+    while (j + V <= n) : (j += V) tail = mulAcc(tail, row[j..][0..V].*, x[j..][0..V].*);
 
-    // Reduce: merge 8 accumulators → 1
-    var sum = @reduce(.Add, (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7));
-
-    // Handle remaining 4-at-a-time
-    while (j + V <= n) : (j += V) {
-        sum += @reduce(.Add, @as(@Vector(V, f32), row[j..][0..V].*) * @as(@Vector(V, f32), x[j..][0..V].*));
-    }
-
+    var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))) + @reduce(.Add, tail);
     while (j < n) : (j += 1) sum += row[j] * x[j];
-
     return sum;
 }
 
@@ -369,6 +366,7 @@ fn matmulRawCached(out: []f32, x: []const f32, raw_data: []const u8, i8_cache: [
 // ── Transformer Forward Pass ─────────────────────────────────────
 
 pub fn forward(config: Config, weights: *const Weights, state: *RunState, token: u32, pos: u32) void {
+    @setFloatMode(.optimized);
     const dim = config.dim;
     const hidden_dim = config.hidden_dim;
     const head_dim = config.headDim();
@@ -438,8 +436,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
                 const kv_h = h / kv_mul;
                 const k_offset = l * seq_len * kv_dim + t * kv_dim + kv_h * head_dim;
                 const k_vec = state.key_cache[k_offset .. k_offset + head_dim];
-                var score: f32 = 0;
-                for (0..head_dim) |d| score += q_head[d] * k_vec[d];
+                const score = dotRow(q_head, k_vec, head_dim);
                 att[t] = score / @sqrt(@as(f32, @floatFromInt(head_dim)));
             }
 
