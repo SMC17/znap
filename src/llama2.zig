@@ -88,6 +88,7 @@ pub const RunState = struct {
     key_cache: []f32, // [n_layers * seq_len * kv_dim]
     value_cache: []f32, // [n_layers * seq_len * kv_dim]
     pool: ?*Pool = null, // null on a single CPU
+    rope: []f32, // [seq_len * head_dim] cos, sin pairs
 
     pub fn init(config: Config, allocator: std.mem.Allocator) !RunState {
         const dim = config.dim;
@@ -107,8 +108,12 @@ pub const RunState = struct {
             pool = p;
         }
 
+        const rope = try allocator.alloc(f32, seq_len * config.headDim());
+        fillRope(rope, config.headDim(), config.rope_freq_base);
+
         return .{
             .pool = pool,
+            .rope = rope,
             .x = try allocator.alloc(f32, dim),
             .xb = try allocator.alloc(f32, dim),
             .xb2 = try allocator.alloc(f32, dim),
@@ -129,6 +134,7 @@ pub const RunState = struct {
             p.deinit();
             allocator.destroy(p);
         }
+        allocator.free(self.rope);
         allocator.free(self.x);
         allocator.free(self.xb);
         allocator.free(self.xb2);
@@ -156,15 +162,86 @@ fn rmsNorm(out: []f32, x: []const f32, weight: []const f32) void {
 
 // ── Softmax ──────────────────────────────────────────────────────
 
+const exp_width = std.simd.suggestVectorLength(f32) orelse 4;
+const ExpVec = @Vector(exp_width, f32);
+
+/// e^x for a vector, within a few units in the last place. Inputs are clamped
+/// to the range where the result is a normal f32.
+fn vexp(x: ExpVec) ExpVec {
+    const c = struct {
+        fn s(v: f32) ExpVec {
+            return @splat(v);
+        }
+    };
+    const v = @min(@max(x, c.s(-87.0)), c.s(88.0));
+    const k = @floor(v * c.s(std.math.log2e) + c.s(0.5));
+    const r = v - k * c.s(0.693359375) - k * c.s(-2.12194440e-4);
+    var y = c.s(1.9875691500e-4);
+    inline for (.{ 1.3981999507e-3, 8.3334519073e-3, 4.1665795894e-2, 1.6666665459e-1, 5.0000001201e-1 }) |co| {
+        y = y * r + c.s(co);
+    }
+    y = y * r * r + r + c.s(1);
+    const Int = @Vector(exp_width, i32);
+    const scale = (@as(Int, @intFromFloat(k)) + @as(Int, @splat(127))) << @splat(23);
+    return y * @as(ExpVec, @bitCast(scale));
+}
+
 fn softmax(x: []f32) void {
     var max_val: f32 = x[0];
-    for (x[1..]) |v| if (v > max_val) { max_val = v; };
-    var sum: f32 = 0;
-    for (x) |*v| {
-        v.* = @exp(v.* - max_val);
-        sum += v.*;
+    for (x[1..]) |v| if (v > max_val) {
+        max_val = v;
+    };
+    var acc: ExpVec = @splat(0);
+    var j: usize = 0;
+    while (j + exp_width <= x.len) : (j += exp_width) {
+        const e = vexp(@as(ExpVec, x[j..][0..exp_width].*) - @as(ExpVec, @splat(max_val)));
+        x[j..][0..exp_width].* = e;
+        acc += e;
+    }
+    var sum = @reduce(.Add, acc);
+    while (j < x.len) : (j += 1) {
+        x[j] = @exp(x[j] - max_val);
+        sum += x[j];
     }
     for (x) |*v| v.* /= sum;
+}
+
+/// gate = silu(gate) * up
+fn swiglu(gate: []f32, up: []const f32) void {
+    var j: usize = 0;
+    while (j + exp_width <= gate.len) : (j += exp_width) {
+        const g: ExpVec = gate[j..][0..exp_width].*;
+        const one: ExpVec = @splat(1);
+        gate[j..][0..exp_width].* = g / (one + vexp(-g)) * @as(ExpVec, up[j..][0..exp_width].*);
+    }
+    while (j < gate.len) : (j += 1) gate[j] = gate[j] / (1.0 + @exp(-gate[j])) * up[j];
+}
+
+/// cos, sin pairs for every position and pair index: [seq_len * head_dim].
+fn fillRope(table: []f32, head_dim: usize, base: f32) void {
+    for (0..table.len / head_dim) |pos| {
+        var i: usize = 0;
+        while (i < head_dim) : (i += 2) {
+            const freq = 1.0 / std.math.pow(f32, base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
+            const angle = @as(f32, @floatFromInt(pos)) * freq;
+            table[pos * head_dim + i] = @cos(angle);
+            table[pos * head_dim + i + 1] = @sin(angle);
+        }
+    }
+}
+
+/// Rotate each head of `v` by one position's cos, sin pairs.
+fn applyRope(v: []f32, rope: []const f32) void {
+    var h: usize = 0;
+    while (h < v.len) : (h += rope.len) {
+        var i: usize = 0;
+        while (i < rope.len) : (i += 2) {
+            const a = v[h + i];
+            const b = v[h + i + 1];
+            v[h + i] = a * rope[i] - b * rope[i + 1];
+            v[h + i + 1] = a * rope[i + 1] + b * rope[i];
+        }
+    }
 }
 
 // ── Matrix-Vector Multiply (SIMD-accelerated) ────────────────────
@@ -464,35 +541,9 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
         matmul(state.pool, state.v, state.xb, weights.wv[l * dim * kv_dim ..], dim);
 
         // RoPE
-        for (0..n_heads) |h| {
-            const q_head = state.q[h * head_dim .. (h + 1) * head_dim];
-            var i: usize = 0;
-            while (i < head_dim) : (i += 2) {
-                const freq = 1.0 / std.math.pow(f32, config.rope_freq_base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
-                const angle = @as(f32, @floatFromInt(pos)) * freq;
-                const cos_a = @cos(angle);
-                const sin_a = @sin(angle);
-                const q0 = q_head[i];
-                const q1 = q_head[i + 1];
-                q_head[i] = q0 * cos_a - q1 * sin_a;
-                q_head[i + 1] = q0 * sin_a + q1 * cos_a;
-            }
-        }
-        // Apply RoPE to K
-        for (0..config.n_kv_heads) |h| {
-            const k_head = state.k[h * head_dim .. (h + 1) * head_dim];
-            var i: usize = 0;
-            while (i < head_dim) : (i += 2) {
-                const freq = 1.0 / std.math.pow(f32, config.rope_freq_base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
-                const angle = @as(f32, @floatFromInt(pos)) * freq;
-                const cos_a = @cos(angle);
-                const sin_a = @sin(angle);
-                const k0 = k_head[i];
-                const k1 = k_head[i + 1];
-                k_head[i] = k0 * cos_a - k1 * sin_a;
-                k_head[i + 1] = k0 * sin_a + k1 * cos_a;
-            }
-        }
+        const rope = state.rope[pos * head_dim ..][0..head_dim];
+        applyRope(state.q, rope);
+        applyRope(state.k, rope);
 
         // Cache K, V
         const cache_offset = l * seq_len * kv_dim + pos * kv_dim;
@@ -536,9 +587,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
         matmul(state.pool, state.hb2, state.xb, weights.w3[l * hidden_dim * dim ..], dim);
 
         // SwiGLU
-        for (0..hidden_dim) |i| {
-            state.hb[i] = state.hb[i] * (1.0 / (1.0 + @exp(-state.hb[i]))) * state.hb2[i];
-        }
+        swiglu(state.hb, state.hb2);
 
         matmul(state.pool, state.xb, state.hb, weights.w2[l * dim * hidden_dim ..], hidden_dim);
         for (0..dim) |i| state.x[i] += state.xb[i];
@@ -1972,5 +2021,13 @@ test "pool matmul matches single thread across many jobs" {
         matmul(null, &a, &x, &w, n);
         matmul(&pool, &b, &x, &w, n);
         try std.testing.expectEqualSlices(f32, &a, &b);
+    }
+}
+
+test "vexp matches exp" {
+    var x: f32 = -86;
+    while (x < 40) : (x += 0.0137) {
+        const got = vexp(@splat(x))[0];
+        try std.testing.expectApproxEqRel(@exp(x), got, 1e-6);
     }
 }
