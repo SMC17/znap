@@ -154,44 +154,74 @@ fn softmax(x: []f32) void {
 
 // ── Matrix-Vector Multiply (SIMD-accelerated) ────────────────────
 
-/// SIMD dot product of a single row — 8-way unrolled for maximum ILP.
+/// Targets with a fused multiply-add. Elsewhere `@mulAdd` would fall back to a
+/// slow library call, so those keep a separate multiply and add.
+const has_fma = switch (@import("builtin").cpu.arch) {
+    .x86_64 => std.Target.x86.featureSetHas(@import("builtin").cpu.features, .fma),
+    .aarch64 => true,
+    else => false,
+};
+
+inline fn madd(comptime T: type, a: T, b: T, c: T) T {
+    return if (has_fma) @mulAdd(T, a, b, c) else a * b + c;
+}
+
+/// Dot product at the target's own vector width, four accumulators deep.
 fn dotRow(row: []const f32, x: []const f32, n: usize) f32 {
-    const V = 4;
-    // 8 accumulators to maximize instruction-level parallelism
-    // M1 can issue 4 FMLA per cycle with enough independent accumulators
-    var a0: @Vector(V, f32) = @splat(0);
-    var a1: @Vector(V, f32) = @splat(0);
-    var a2: @Vector(V, f32) = @splat(0);
-    var a3: @Vector(V, f32) = @splat(0);
-    var a4: @Vector(V, f32) = @splat(0);
-    var a5: @Vector(V, f32) = @splat(0);
-    var a6: @Vector(V, f32) = @splat(0);
-    var a7: @Vector(V, f32) = @splat(0);
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var acc: [4]Vec = @splat(@splat(0));
     var j: usize = 0;
-
-    // Process 32 floats per iteration (8 × 4-wide FMLA)
-    while (j + 32 <= n) : (j += 32) {
-        a0 += @as(@Vector(V, f32), row[j..][0..4].*) * @as(@Vector(V, f32), x[j..][0..4].*);
-        a1 += @as(@Vector(V, f32), row[j + 4 ..][0..4].*) * @as(@Vector(V, f32), x[j + 4 ..][0..4].*);
-        a2 += @as(@Vector(V, f32), row[j + 8 ..][0..4].*) * @as(@Vector(V, f32), x[j + 8 ..][0..4].*);
-        a3 += @as(@Vector(V, f32), row[j + 12 ..][0..4].*) * @as(@Vector(V, f32), x[j + 12 ..][0..4].*);
-        a4 += @as(@Vector(V, f32), row[j + 16 ..][0..4].*) * @as(@Vector(V, f32), x[j + 16 ..][0..4].*);
-        a5 += @as(@Vector(V, f32), row[j + 20 ..][0..4].*) * @as(@Vector(V, f32), x[j + 20 ..][0..4].*);
-        a6 += @as(@Vector(V, f32), row[j + 24 ..][0..4].*) * @as(@Vector(V, f32), x[j + 24 ..][0..4].*);
-        a7 += @as(@Vector(V, f32), row[j + 28 ..][0..4].*) * @as(@Vector(V, f32), x[j + 28 ..][0..4].*);
+    while (j + 4 * V <= n) : (j += 4 * V) {
+        inline for (0..4) |u| {
+            acc[u] = madd(Vec, row[j + u * V ..][0..V].*, x[j + u * V ..][0..V].*, acc[u]);
+        }
     }
-
-    // Reduce: merge 8 accumulators → 1
-    var sum = @reduce(.Add, (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7));
-
-    // Handle remaining 4-at-a-time
+    var rest: Vec = (acc[0] + acc[1]) + (acc[2] + acc[3]);
     while (j + V <= n) : (j += V) {
-        sum += @reduce(.Add, @as(@Vector(V, f32), row[j..][0..V].*) * @as(@Vector(V, f32), x[j..][0..V].*));
+        rest = madd(Vec, row[j..][0..V].*, x[j..][0..V].*, rest);
     }
-
+    var sum = @reduce(.Add, rest);
     while (j < n) : (j += 1) sum += row[j] * x[j];
-
     return sum;
+}
+
+/// Rows [first, last) of w * x, four rows per pass so x is loaded once for four.
+fn matmulRows(out: []f32, w: []const f32, x: []const f32, n: usize, first: usize, last: usize) void {
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var i = first;
+    while (i + 4 <= last) : (i += 4) {
+        var acc: [8]Vec = @splat(@splat(0));
+        var j: usize = 0;
+        while (j + 2 * V <= n) : (j += 2 * V) {
+            const x0: Vec = x[j..][0..V].*;
+            const x1: Vec = x[j + V ..][0..V].*;
+            inline for (0..4) |r| {
+                const row = w[(i + r) * n ..];
+                acc[2 * r] = madd(Vec, row[j..][0..V].*, x0, acc[2 * r]);
+                acc[2 * r + 1] = madd(Vec, row[j + V ..][0..V].*, x1, acc[2 * r + 1]);
+            }
+        }
+        inline for (0..4) |r| {
+            var sum = @reduce(.Add, acc[2 * r] + acc[2 * r + 1]);
+            for (j..n) |k| sum += w[(i + r) * n + k] * x[k];
+            out[i + r] = sum;
+        }
+    }
+    while (i < last) : (i += 1) out[i] = dotRow(w[i * n ..][0..n], x, n);
+}
+
+/// out += a * x, vectorised.
+fn addScaled(out: []f32, x: []const f32, a: f32) void {
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var j: usize = 0;
+    while (j + V <= out.len) : (j += V) {
+        const o: Vec = out[j..][0..V].*;
+        out[j..][0..V].* = madd(Vec, @splat(a), x[j..][0..V].*, o);
+    }
+    while (j < out.len) : (j += 1) out[j] += a * x[j];
 }
 
 /// Multithreaded worker for parallel matmul rows.
@@ -205,9 +235,7 @@ const MatmulWork = struct {
 };
 
 fn matmulWorker(work: MatmulWork) void {
-    for (work.start_row..work.end_row) |i| {
-        work.out[i] = dotRow(work.w[i * work.n ..][0..work.n], work.x, work.n);
-    }
+    matmulRows(work.out, work.w, work.x, work.n, work.start_row, work.end_row);
 }
 
 fn matmul(out: []f32, x: []const f32, w: []const f32, n: usize) void {
@@ -219,18 +247,14 @@ fn matmul(out: []f32, x: []const f32, w: []const f32, n: usize) void {
     // Layer matmuls: 288-1536 rows × 288-576 cols = 83K-885K elements.
     // Threshold: 2M elements — only catches vocab projections.
     if (d * n < 2_000_000) {
-        for (0..d) |i| {
-            out[i] = dotRow(w[i * n ..][0..n], x, n);
-        }
+        matmulRows(out, w, x, n, 0, d);
         return;
     }
 
     // Multithreaded: split rows across available cores
     const n_threads = @min(std.Thread.getCpuCount() catch 1, 8);
     if (n_threads <= 1) {
-        for (0..d) |i| {
-            out[i] = dotRow(w[i * n ..][0..n], x, n);
-        }
+        matmulRows(out, w, x, n, 0, d);
         return;
     }
 
@@ -438,8 +462,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
                 const kv_h = h / kv_mul;
                 const k_offset = l * seq_len * kv_dim + t * kv_dim + kv_h * head_dim;
                 const k_vec = state.key_cache[k_offset .. k_offset + head_dim];
-                var score: f32 = 0;
-                for (0..head_dim) |d| score += q_head[d] * k_vec[d];
+                const score = dotRow(q_head, k_vec, head_dim);
                 att[t] = score / @sqrt(@as(f32, @floatFromInt(head_dim)));
             }
 
@@ -452,9 +475,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
                 const kv_h = h / kv_mul;
                 const v_offset = l * seq_len * kv_dim + t * kv_dim + kv_h * head_dim;
                 const v_vec = state.value_cache[v_offset .. v_offset + head_dim];
-                for (0..head_dim) |d| {
-                    xb_head[d] += att[t] * v_vec[d];
-                }
+                addScaled(xb_head, v_vec, att[t]);
             }
         }
 
@@ -1864,3 +1885,25 @@ pub const GGUFModel = struct {
         };
     }
 };
+
+test "matmulRows and addScaled match the plain loops at awkward sizes" {
+    var w: [9 * 131]f32 = undefined;
+    var x: [131]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&w) |*v| v.* = prng.random().float(f32) - 0.5;
+    for (&x) |*v| v.* = prng.random().float(f32) - 0.5;
+    for ([_]usize{ 1, 3, 4, 5, 8, 9 }) |rows| {
+        for ([_]usize{ 1, 7, 16, 33, 64, 131 }) |n| {
+            var out: [9]f32 = undefined;
+            matmulRows(out[0..rows], w[0 .. rows * n], x[0..n], n, 0, rows);
+            var acc: [131]f32 = x;
+            addScaled(acc[0..n], w[0..n], 0.25);
+            for (0..rows) |i| {
+                var want: f32 = 0;
+                for (0..n) |j| want += w[i * n + j] * x[j];
+                try std.testing.expectApproxEqAbs(want, out[i], 1e-4);
+            }
+            for (0..n) |j| try std.testing.expectApproxEqAbs(x[j] + 0.25 * w[j], acc[j], 1e-6);
+        }
+    }
+}
