@@ -87,6 +87,8 @@ pub const RunState = struct {
     logits: []f32, // [vocab_size] output logits
     key_cache: []f32, // [n_layers * seq_len * kv_dim]
     value_cache: []f32, // [n_layers * seq_len * kv_dim]
+    pool: ?*Pool = null, // null on a single CPU
+    rope: []f32, // [seq_len * head_dim] cos, sin pairs
 
     pub fn init(config: Config, allocator: std.mem.Allocator) !RunState {
         const dim = config.dim;
@@ -97,7 +99,21 @@ pub const RunState = struct {
         const seq_len = config.seq_len;
         const n_heads = config.n_heads;
 
+        var pool: ?*Pool = null;
+        const cpus = std.Thread.getCpuCount() catch 1;
+        if (cpus > 1) {
+            const p = try allocator.create(Pool);
+            p.* = .{};
+            p.start(cpus);
+            pool = p;
+        }
+
+        const rope = try allocator.alloc(f32, seq_len * config.headDim());
+        fillRope(rope, config.headDim(), config.rope_freq_base);
+
         return .{
+            .pool = pool,
+            .rope = rope,
             .x = try allocator.alloc(f32, dim),
             .xb = try allocator.alloc(f32, dim),
             .xb2 = try allocator.alloc(f32, dim),
@@ -114,6 +130,11 @@ pub const RunState = struct {
     }
 
     pub fn deinit(self: *RunState, allocator: std.mem.Allocator) void {
+        if (self.pool) |p| {
+            p.deinit();
+            allocator.destroy(p);
+        }
+        allocator.free(self.rope);
         allocator.free(self.x);
         allocator.free(self.xb);
         allocator.free(self.xb2);
@@ -141,124 +162,251 @@ fn rmsNorm(out: []f32, x: []const f32, weight: []const f32) void {
 
 // ── Softmax ──────────────────────────────────────────────────────
 
+const exp_width = std.simd.suggestVectorLength(f32) orelse 4;
+const ExpVec = @Vector(exp_width, f32);
+
+/// e^x for a vector, within a few units in the last place. Inputs are clamped
+/// to the range where the result is a normal f32.
+fn vexp(x: ExpVec) ExpVec {
+    const c = struct {
+        fn s(v: f32) ExpVec {
+            return @splat(v);
+        }
+    };
+    const v = @min(@max(x, c.s(-87.0)), c.s(88.0));
+    const k = @floor(v * c.s(std.math.log2e) + c.s(0.5));
+    const r = v - k * c.s(0.693359375) - k * c.s(-2.12194440e-4);
+    var y = c.s(1.9875691500e-4);
+    inline for (.{ 1.3981999507e-3, 8.3334519073e-3, 4.1665795894e-2, 1.6666665459e-1, 5.0000001201e-1 }) |co| {
+        y = y * r + c.s(co);
+    }
+    y = y * r * r + r + c.s(1);
+    const Int = @Vector(exp_width, i32);
+    const scale = (@as(Int, @intFromFloat(k)) + @as(Int, @splat(127))) << @splat(23);
+    return y * @as(ExpVec, @bitCast(scale));
+}
+
 fn softmax(x: []f32) void {
     var max_val: f32 = x[0];
-    for (x[1..]) |v| if (v > max_val) { max_val = v; };
-    var sum: f32 = 0;
-    for (x) |*v| {
-        v.* = @exp(v.* - max_val);
-        sum += v.*;
+    for (x[1..]) |v| if (v > max_val) {
+        max_val = v;
+    };
+    var acc: ExpVec = @splat(0);
+    var j: usize = 0;
+    while (j + exp_width <= x.len) : (j += exp_width) {
+        const e = vexp(@as(ExpVec, x[j..][0..exp_width].*) - @as(ExpVec, @splat(max_val)));
+        x[j..][0..exp_width].* = e;
+        acc += e;
+    }
+    var sum = @reduce(.Add, acc);
+    while (j < x.len) : (j += 1) {
+        x[j] = @exp(x[j] - max_val);
+        sum += x[j];
     }
     for (x) |*v| v.* /= sum;
 }
 
+/// gate = silu(gate) * up
+fn swiglu(gate: []f32, up: []const f32) void {
+    var j: usize = 0;
+    while (j + exp_width <= gate.len) : (j += exp_width) {
+        const g: ExpVec = gate[j..][0..exp_width].*;
+        const one: ExpVec = @splat(1);
+        gate[j..][0..exp_width].* = g / (one + vexp(-g)) * @as(ExpVec, up[j..][0..exp_width].*);
+    }
+    while (j < gate.len) : (j += 1) gate[j] = gate[j] / (1.0 + @exp(-gate[j])) * up[j];
+}
+
+/// cos, sin pairs for every position and pair index: [seq_len * head_dim].
+fn fillRope(table: []f32, head_dim: usize, base: f32) void {
+    for (0..table.len / head_dim) |pos| {
+        var i: usize = 0;
+        while (i < head_dim) : (i += 2) {
+            const freq = 1.0 / std.math.pow(f32, base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
+            const angle = @as(f32, @floatFromInt(pos)) * freq;
+            table[pos * head_dim + i] = @cos(angle);
+            table[pos * head_dim + i + 1] = @sin(angle);
+        }
+    }
+}
+
+/// Rotate each head of `v` by one position's cos, sin pairs.
+fn applyRope(v: []f32, rope: []const f32) void {
+    var h: usize = 0;
+    while (h < v.len) : (h += rope.len) {
+        var i: usize = 0;
+        while (i < rope.len) : (i += 2) {
+            const a = v[h + i];
+            const b = v[h + i + 1];
+            v[h + i] = a * rope[i] - b * rope[i + 1];
+            v[h + i + 1] = a * rope[i + 1] + b * rope[i];
+        }
+    }
+}
+
 // ── Matrix-Vector Multiply (SIMD-accelerated) ────────────────────
 
-/// SIMD dot product of a single row — 8-way unrolled for maximum ILP.
+/// Targets with a fused multiply-add. Elsewhere `@mulAdd` would fall back to a
+/// slow library call, so those keep a separate multiply and add.
+const has_fma = switch (@import("builtin").cpu.arch) {
+    .x86_64 => std.Target.x86.featureSetHas(@import("builtin").cpu.features, .fma),
+    .aarch64 => true,
+    else => false,
+};
+
+inline fn madd(comptime T: type, a: T, b: T, c: T) T {
+    return if (has_fma) @mulAdd(T, a, b, c) else a * b + c;
+}
+
+/// Dot product at the target's own vector width, four accumulators deep.
 fn dotRow(row: []const f32, x: []const f32, n: usize) f32 {
-    const V = 4;
-    // 8 accumulators to maximize instruction-level parallelism
-    // M1 can issue 4 FMLA per cycle with enough independent accumulators
-    var a0: @Vector(V, f32) = @splat(0);
-    var a1: @Vector(V, f32) = @splat(0);
-    var a2: @Vector(V, f32) = @splat(0);
-    var a3: @Vector(V, f32) = @splat(0);
-    var a4: @Vector(V, f32) = @splat(0);
-    var a5: @Vector(V, f32) = @splat(0);
-    var a6: @Vector(V, f32) = @splat(0);
-    var a7: @Vector(V, f32) = @splat(0);
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var acc: [4]Vec = @splat(@splat(0));
     var j: usize = 0;
-
-    // Process 32 floats per iteration (8 × 4-wide FMLA)
-    while (j + 32 <= n) : (j += 32) {
-        a0 += @as(@Vector(V, f32), row[j..][0..4].*) * @as(@Vector(V, f32), x[j..][0..4].*);
-        a1 += @as(@Vector(V, f32), row[j + 4 ..][0..4].*) * @as(@Vector(V, f32), x[j + 4 ..][0..4].*);
-        a2 += @as(@Vector(V, f32), row[j + 8 ..][0..4].*) * @as(@Vector(V, f32), x[j + 8 ..][0..4].*);
-        a3 += @as(@Vector(V, f32), row[j + 12 ..][0..4].*) * @as(@Vector(V, f32), x[j + 12 ..][0..4].*);
-        a4 += @as(@Vector(V, f32), row[j + 16 ..][0..4].*) * @as(@Vector(V, f32), x[j + 16 ..][0..4].*);
-        a5 += @as(@Vector(V, f32), row[j + 20 ..][0..4].*) * @as(@Vector(V, f32), x[j + 20 ..][0..4].*);
-        a6 += @as(@Vector(V, f32), row[j + 24 ..][0..4].*) * @as(@Vector(V, f32), x[j + 24 ..][0..4].*);
-        a7 += @as(@Vector(V, f32), row[j + 28 ..][0..4].*) * @as(@Vector(V, f32), x[j + 28 ..][0..4].*);
+    while (j + 4 * V <= n) : (j += 4 * V) {
+        inline for (0..4) |u| {
+            acc[u] = madd(Vec, row[j + u * V ..][0..V].*, x[j + u * V ..][0..V].*, acc[u]);
+        }
     }
-
-    // Reduce: merge 8 accumulators → 1
-    var sum = @reduce(.Add, (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7));
-
-    // Handle remaining 4-at-a-time
+    var rest: Vec = (acc[0] + acc[1]) + (acc[2] + acc[3]);
     while (j + V <= n) : (j += V) {
-        sum += @reduce(.Add, @as(@Vector(V, f32), row[j..][0..V].*) * @as(@Vector(V, f32), x[j..][0..V].*));
+        rest = madd(Vec, row[j..][0..V].*, x[j..][0..V].*, rest);
     }
-
+    var sum = @reduce(.Add, rest);
     while (j < n) : (j += 1) sum += row[j] * x[j];
-
     return sum;
 }
 
-/// Multithreaded worker for parallel matmul rows.
-const MatmulWork = struct {
-    out: []f32,
-    w: []const f32,
-    x: []const f32,
-    n: usize,
-    start_row: usize,
-    end_row: usize,
-};
-
-fn matmulWorker(work: MatmulWork) void {
-    for (work.start_row..work.end_row) |i| {
-        work.out[i] = dotRow(work.w[i * work.n ..][0..work.n], work.x, work.n);
+/// Rows [first, last) of w * x, four rows per pass so x is loaded once for four.
+fn matmulRows(out: []f32, w: []const f32, x: []const f32, n: usize, first: usize, last: usize) void {
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var i = first;
+    while (i + 4 <= last) : (i += 4) {
+        var acc: [8]Vec = @splat(@splat(0));
+        var j: usize = 0;
+        while (j + 2 * V <= n) : (j += 2 * V) {
+            const x0: Vec = x[j..][0..V].*;
+            const x1: Vec = x[j + V ..][0..V].*;
+            inline for (0..4) |r| {
+                const row = w[(i + r) * n ..];
+                acc[2 * r] = madd(Vec, row[j..][0..V].*, x0, acc[2 * r]);
+                acc[2 * r + 1] = madd(Vec, row[j + V ..][0..V].*, x1, acc[2 * r + 1]);
+            }
+        }
+        inline for (0..4) |r| {
+            var sum = @reduce(.Add, acc[2 * r] + acc[2 * r + 1]);
+            for (j..n) |k| sum += w[(i + r) * n + k] * x[k];
+            out[i + r] = sum;
+        }
     }
+    while (i < last) : (i += 1) out[i] = dotRow(w[i * n ..][0..n], x, n);
 }
 
-fn matmul(out: []f32, x: []const f32, w: []const f32, n: usize) void {
-    const d = out.len;
+/// out += a * x, vectorised.
+fn addScaled(out: []f32, x: []const f32, a: f32) void {
+    const V = std.simd.suggestVectorLength(f32) orelse 4;
+    const Vec = @Vector(V, f32);
+    var j: usize = 0;
+    while (j + V <= out.len) : (j += V) {
+        const o: Vec = out[j..][0..V].*;
+        out[j..][0..V].* = madd(Vec, @splat(a), x[j..][0..V].*, o);
+    }
+    while (j < out.len) : (j += 1) out[j] += a * x[j];
+}
 
-    // Only multithread for truly large matmuls (vocab projection).
-    // Thread spawn overhead (~20μs) must be amortized over enough work.
-    // Vocab projections: 32K-49K output rows × 288-576 cols = 9M-28M elements.
-    // Layer matmuls: 288-1536 rows × 288-576 cols = 83K-885K elements.
-    // Threshold: 2M elements — only catches vocab projections.
-    if (d * n < 2_000_000) {
-        for (0..d) |i| {
-            out[i] = dotRow(w[i * n ..][0..n], x, n);
+/// Persistent workers for matmul rows. One matmul at a time: the caller takes
+/// the first chunk, workers take the rest, then the caller waits for them.
+/// Idle workers spin briefly and then sleep on a futex.
+pub const Pool = struct {
+    const max_threads = 8;
+    const spins = 20_000;
+
+    threads: [max_threads - 1]std.Thread = undefined,
+    workers: usize = 0,
+    generation: std.atomic.Value(u32) = .init(0),
+    pending: std.atomic.Value(u32) = .init(0),
+    stop: bool = false,
+    out: []f32 = &.{},
+    w: []const f32 = &.{},
+    x: []const f32 = &.{},
+    n: usize = 0,
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    /// `self` must not move until deinit. `total` counts the calling thread.
+    pub fn start(self: *Pool, total: usize) void {
+        const want = @min(total, max_threads) -| 1;
+        // Workers read `workers` to size their chunk, so set it before the first job.
+        while (self.workers < want) {
+            self.threads[self.workers] = std.Thread.spawn(.{}, work, .{ self, self.workers + 1 }) catch break;
+            self.workers += 1;
         }
-        return;
     }
 
-    // Multithreaded: split rows across available cores
-    const n_threads = @min(std.Thread.getCpuCount() catch 1, 8);
-    if (n_threads <= 1) {
-        for (0..d) |i| {
-            out[i] = dotRow(w[i * n ..][0..n], x, n);
+    pub fn deinit(self: *Pool) void {
+        self.stop = true;
+        _ = self.generation.fetchAdd(1, .release);
+        io().futexWake(u32, &self.generation.raw, max_threads);
+        for (self.threads[0..self.workers]) |t| t.join();
+        self.workers = 0;
+    }
+
+    /// Chunk `index` of the rows, on a four-row boundary.
+    fn chunk(self: *const Pool, index: usize) void {
+        const d = self.out.len;
+        const parts = self.workers + 1;
+        const size = std.mem.alignForward(usize, (d + parts - 1) / parts, 4);
+        const first = @min(d, index * size);
+        const last = @min(d, first + size);
+        matmulRows(self.out, self.w, self.x, self.n, first, last);
+    }
+
+    fn run(self: *Pool, out: []f32, x: []const f32, w: []const f32, n: usize) void {
+        self.out = out;
+        self.w = w;
+        self.x = x;
+        self.n = n;
+        self.pending.store(@intCast(self.workers), .monotonic);
+        _ = self.generation.fetchAdd(1, .release);
+        io().futexWake(u32, &self.generation.raw, max_threads);
+        self.chunk(0);
+        var i: usize = 0;
+        while (self.pending.load(.acquire) != 0) : (i += 1) {
+            if (i < spins) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
         }
-        return;
     }
 
-    const rows_per_thread = d / n_threads;
-    var threads: [8]std.Thread = undefined;
-    var spawned: usize = 0;
-
-    for (0..n_threads) |t| {
-        const start = t * rows_per_thread;
-        const end = if (t == n_threads - 1) d else (t + 1) * rows_per_thread;
-        if (start >= end) continue;
-
-        threads[t] = std.Thread.spawn(.{}, matmulWorker, .{MatmulWork{
-            .out = out,
-            .w = w,
-            .x = x,
-            .n = n,
-            .start_row = start,
-            .end_row = end,
-        }}) catch {
-            // Fallback: do this chunk on current thread
-            matmulWorker(.{ .out = out, .w = w, .x = x, .n = n, .start_row = start, .end_row = end });
-            continue;
-        };
-        spawned += 1;
+    fn work(self: *Pool, index: usize) void {
+        var seen: u32 = 0;
+        while (true) {
+            var i: usize = 0;
+            while (self.generation.load(.acquire) == seen) : (i += 1) {
+                if (i < spins) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    io().futexWaitUncancelable(u32, &self.generation.raw, seen);
+                }
+            }
+            seen +%= 1;
+            if (self.stop) return;
+            self.chunk(index);
+            _ = self.pending.fetchSub(1, .release);
+        }
     }
+};
 
-    for (0..spawned) |t| threads[t].join();
+/// Below this many weights the hand-off costs more than it saves.
+const pool_min_elements = 30_000;
+
+fn matmul(pool: ?*Pool, out: []f32, x: []const f32, w: []const f32, n: usize) void {
+    if (pool) |p| {
+        if (out.len * n >= pool_min_elements) return p.run(out, x, w, n);
+    }
+    matmulRows(out, w, x, n, 0, out.len);
 }
 
 /// Quantized weight storage — raw bytes + metadata for native quantized matmul.
@@ -388,40 +536,14 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
         rmsNorm(state.xb, state.x, weights.rms_att_weight[l * dim .. (l + 1) * dim]);
 
         // QKV projections
-        matmul(state.q, state.xb, weights.wq[l * dim * dim ..], dim);
-        matmul(state.k, state.xb, weights.wk[l * dim * kv_dim ..], dim);
-        matmul(state.v, state.xb, weights.wv[l * dim * kv_dim ..], dim);
+        matmul(state.pool, state.q, state.xb, weights.wq[l * dim * dim ..], dim);
+        matmul(state.pool, state.k, state.xb, weights.wk[l * dim * kv_dim ..], dim);
+        matmul(state.pool, state.v, state.xb, weights.wv[l * dim * kv_dim ..], dim);
 
         // RoPE
-        for (0..n_heads) |h| {
-            const q_head = state.q[h * head_dim .. (h + 1) * head_dim];
-            var i: usize = 0;
-            while (i < head_dim) : (i += 2) {
-                const freq = 1.0 / std.math.pow(f32, config.rope_freq_base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
-                const angle = @as(f32, @floatFromInt(pos)) * freq;
-                const cos_a = @cos(angle);
-                const sin_a = @sin(angle);
-                const q0 = q_head[i];
-                const q1 = q_head[i + 1];
-                q_head[i] = q0 * cos_a - q1 * sin_a;
-                q_head[i + 1] = q0 * sin_a + q1 * cos_a;
-            }
-        }
-        // Apply RoPE to K
-        for (0..config.n_kv_heads) |h| {
-            const k_head = state.k[h * head_dim .. (h + 1) * head_dim];
-            var i: usize = 0;
-            while (i < head_dim) : (i += 2) {
-                const freq = 1.0 / std.math.pow(f32, config.rope_freq_base, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(head_dim)));
-                const angle = @as(f32, @floatFromInt(pos)) * freq;
-                const cos_a = @cos(angle);
-                const sin_a = @sin(angle);
-                const k0 = k_head[i];
-                const k1 = k_head[i + 1];
-                k_head[i] = k0 * cos_a - k1 * sin_a;
-                k_head[i + 1] = k0 * sin_a + k1 * cos_a;
-            }
-        }
+        const rope = state.rope[pos * head_dim ..][0..head_dim];
+        applyRope(state.q, rope);
+        applyRope(state.k, rope);
 
         // Cache K, V
         const cache_offset = l * seq_len * kv_dim + pos * kv_dim;
@@ -438,8 +560,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
                 const kv_h = h / kv_mul;
                 const k_offset = l * seq_len * kv_dim + t * kv_dim + kv_h * head_dim;
                 const k_vec = state.key_cache[k_offset .. k_offset + head_dim];
-                var score: f32 = 0;
-                for (0..head_dim) |d| score += q_head[d] * k_vec[d];
+                const score = dotRow(q_head, k_vec, head_dim);
                 att[t] = score / @sqrt(@as(f32, @floatFromInt(head_dim)));
             }
 
@@ -452,27 +573,23 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
                 const kv_h = h / kv_mul;
                 const v_offset = l * seq_len * kv_dim + t * kv_dim + kv_h * head_dim;
                 const v_vec = state.value_cache[v_offset .. v_offset + head_dim];
-                for (0..head_dim) |d| {
-                    xb_head[d] += att[t] * v_vec[d];
-                }
+                addScaled(xb_head, v_vec, att[t]);
             }
         }
 
         // Output projection + residual
-        matmul(state.xb2, state.xb, weights.wo[l * dim * dim ..], dim);
+        matmul(state.pool, state.xb2, state.xb, weights.wo[l * dim * dim ..], dim);
         for (0..dim) |i| state.x[i] += state.xb2[i];
 
         // FFN
         rmsNorm(state.xb, state.x, weights.rms_ffn_weight[l * dim .. (l + 1) * dim]);
-        matmul(state.hb, state.xb, weights.w1[l * hidden_dim * dim ..], dim);
-        matmul(state.hb2, state.xb, weights.w3[l * hidden_dim * dim ..], dim);
+        matmul(state.pool, state.hb, state.xb, weights.w1[l * hidden_dim * dim ..], dim);
+        matmul(state.pool, state.hb2, state.xb, weights.w3[l * hidden_dim * dim ..], dim);
 
         // SwiGLU
-        for (0..hidden_dim) |i| {
-            state.hb[i] = state.hb[i] * (1.0 / (1.0 + @exp(-state.hb[i]))) * state.hb2[i];
-        }
+        swiglu(state.hb, state.hb2);
 
-        matmul(state.xb, state.hb, weights.w2[l * dim * hidden_dim ..], hidden_dim);
+        matmul(state.pool, state.xb, state.hb, weights.w2[l * dim * hidden_dim ..], hidden_dim);
         for (0..dim) |i| state.x[i] += state.xb[i];
     }
 
@@ -480,7 +597,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
     rmsNorm(state.x, state.x, weights.rms_final_weight);
 
     // Classifier
-    matmul(state.logits, state.x, weights.wcls, dim);
+    matmul(state.pool, state.logits, state.x, weights.wcls, dim);
 }
 
 /// INT8 weight set — requantized from f32 for fast inference.
@@ -774,7 +891,7 @@ pub fn forwardQuantized(
     if (qw.raw_wcls) |raw| {
         matmulRaw(state.logits, state.x, raw, qw.wcls_cols, qw.wcls_type);
     } else {
-        matmul(state.logits, state.x, weights.wcls, dim);
+        matmul(state.pool, state.logits, state.x, weights.wcls, dim);
     }
 }
 
@@ -1864,3 +1981,53 @@ pub const GGUFModel = struct {
         };
     }
 };
+
+test "matmulRows and addScaled match the plain loops at awkward sizes" {
+    var w: [9 * 131]f32 = undefined;
+    var x: [131]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (&w) |*v| v.* = prng.random().float(f32) - 0.5;
+    for (&x) |*v| v.* = prng.random().float(f32) - 0.5;
+    for ([_]usize{ 1, 3, 4, 5, 8, 9 }) |rows| {
+        for ([_]usize{ 1, 7, 16, 33, 64, 131 }) |n| {
+            var out: [9]f32 = undefined;
+            matmulRows(out[0..rows], w[0 .. rows * n], x[0..n], n, 0, rows);
+            var acc: [131]f32 = x;
+            addScaled(acc[0..n], w[0..n], 0.25);
+            for (0..rows) |i| {
+                var want: f32 = 0;
+                for (0..n) |j| want += w[i * n + j] * x[j];
+                try std.testing.expectApproxEqAbs(want, out[i], 1e-4);
+            }
+            for (0..n) |j| try std.testing.expectApproxEqAbs(x[j] + 0.25 * w[j], acc[j], 1e-6);
+        }
+    }
+}
+
+test "pool matmul matches single thread across many jobs" {
+    const n = 288;
+    const d = 147; // not a multiple of the chunk size
+    var w: [d * n]f32 = undefined;
+    var x: [n]f32 = undefined;
+    var a: [d]f32 = undefined;
+    var b: [d]f32 = undefined;
+    for (&w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) * 0.25 - 1;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.5 - 1;
+    var pool: Pool = .{};
+    pool.start(4);
+    defer pool.deinit();
+    for (0..2000) |job| {
+        x[job % n] += 0.5;
+        matmul(null, &a, &x, &w, n);
+        matmul(&pool, &b, &x, &w, n);
+        try std.testing.expectEqualSlices(f32, &a, &b);
+    }
+}
+
+test "vexp matches exp" {
+    var x: f32 = -86;
+    while (x < 40) : (x += 0.0137) {
+        const got = vexp(@splat(x))[0];
+        try std.testing.expectApproxEqRel(@exp(x), got, 1e-6);
+    }
+}
