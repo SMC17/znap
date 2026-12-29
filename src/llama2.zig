@@ -87,6 +87,7 @@ pub const RunState = struct {
     logits: []f32, // [vocab_size] output logits
     key_cache: []f32, // [n_layers * seq_len * kv_dim]
     value_cache: []f32, // [n_layers * seq_len * kv_dim]
+    pool: ?*Pool = null, // null on a single CPU
 
     pub fn init(config: Config, allocator: std.mem.Allocator) !RunState {
         const dim = config.dim;
@@ -97,7 +98,17 @@ pub const RunState = struct {
         const seq_len = config.seq_len;
         const n_heads = config.n_heads;
 
+        var pool: ?*Pool = null;
+        const cpus = std.Thread.getCpuCount() catch 1;
+        if (cpus > 1) {
+            const p = try allocator.create(Pool);
+            p.* = .{};
+            p.start(cpus);
+            pool = p;
+        }
+
         return .{
+            .pool = pool,
             .x = try allocator.alloc(f32, dim),
             .xb = try allocator.alloc(f32, dim),
             .xb2 = try allocator.alloc(f32, dim),
@@ -114,6 +125,10 @@ pub const RunState = struct {
     }
 
     pub fn deinit(self: *RunState, allocator: std.mem.Allocator) void {
+        if (self.pool) |p| {
+            p.deinit();
+            allocator.destroy(p);
+        }
         allocator.free(self.x);
         allocator.free(self.xb);
         allocator.free(self.xb2);
@@ -224,65 +239,97 @@ fn addScaled(out: []f32, x: []const f32, a: f32) void {
     while (j < out.len) : (j += 1) out[j] += a * x[j];
 }
 
-/// Multithreaded worker for parallel matmul rows.
-const MatmulWork = struct {
-    out: []f32,
-    w: []const f32,
-    x: []const f32,
-    n: usize,
-    start_row: usize,
-    end_row: usize,
+/// Persistent workers for matmul rows. One matmul at a time: the caller takes
+/// the first chunk, workers take the rest, then the caller waits for them.
+/// Idle workers spin briefly and then sleep on a futex.
+pub const Pool = struct {
+    const max_threads = 8;
+    const spins = 20_000;
+
+    threads: [max_threads - 1]std.Thread = undefined,
+    workers: usize = 0,
+    generation: std.atomic.Value(u32) = .init(0),
+    pending: std.atomic.Value(u32) = .init(0),
+    stop: bool = false,
+    out: []f32 = &.{},
+    w: []const f32 = &.{},
+    x: []const f32 = &.{},
+    n: usize = 0,
+
+    fn io() std.Io {
+        return std.Io.Threaded.global_single_threaded.io();
+    }
+
+    /// `self` must not move until deinit. `total` counts the calling thread.
+    pub fn start(self: *Pool, total: usize) void {
+        const want = @min(total, max_threads) -| 1;
+        // Workers read `workers` to size their chunk, so set it before the first job.
+        while (self.workers < want) {
+            self.threads[self.workers] = std.Thread.spawn(.{}, work, .{ self, self.workers + 1 }) catch break;
+            self.workers += 1;
+        }
+    }
+
+    pub fn deinit(self: *Pool) void {
+        self.stop = true;
+        _ = self.generation.fetchAdd(1, .release);
+        io().futexWake(u32, &self.generation.raw, max_threads);
+        for (self.threads[0..self.workers]) |t| t.join();
+        self.workers = 0;
+    }
+
+    /// Chunk `index` of the rows, on a four-row boundary.
+    fn chunk(self: *const Pool, index: usize) void {
+        const d = self.out.len;
+        const parts = self.workers + 1;
+        const size = std.mem.alignForward(usize, (d + parts - 1) / parts, 4);
+        const first = @min(d, index * size);
+        const last = @min(d, first + size);
+        matmulRows(self.out, self.w, self.x, self.n, first, last);
+    }
+
+    fn run(self: *Pool, out: []f32, x: []const f32, w: []const f32, n: usize) void {
+        self.out = out;
+        self.w = w;
+        self.x = x;
+        self.n = n;
+        self.pending.store(@intCast(self.workers), .monotonic);
+        _ = self.generation.fetchAdd(1, .release);
+        io().futexWake(u32, &self.generation.raw, max_threads);
+        self.chunk(0);
+        var i: usize = 0;
+        while (self.pending.load(.acquire) != 0) : (i += 1) {
+            if (i < spins) std.atomic.spinLoopHint() else std.Thread.yield() catch {};
+        }
+    }
+
+    fn work(self: *Pool, index: usize) void {
+        var seen: u32 = 0;
+        while (true) {
+            var i: usize = 0;
+            while (self.generation.load(.acquire) == seen) : (i += 1) {
+                if (i < spins) {
+                    std.atomic.spinLoopHint();
+                } else {
+                    io().futexWaitUncancelable(u32, &self.generation.raw, seen);
+                }
+            }
+            seen +%= 1;
+            if (self.stop) return;
+            self.chunk(index);
+            _ = self.pending.fetchSub(1, .release);
+        }
+    }
 };
 
-fn matmulWorker(work: MatmulWork) void {
-    matmulRows(work.out, work.w, work.x, work.n, work.start_row, work.end_row);
-}
+/// Below this many weights the hand-off costs more than it saves.
+const pool_min_elements = 30_000;
 
-fn matmul(out: []f32, x: []const f32, w: []const f32, n: usize) void {
-    const d = out.len;
-
-    // Only multithread for truly large matmuls (vocab projection).
-    // Thread spawn overhead (~20μs) must be amortized over enough work.
-    // Vocab projections: 32K-49K output rows × 288-576 cols = 9M-28M elements.
-    // Layer matmuls: 288-1536 rows × 288-576 cols = 83K-885K elements.
-    // Threshold: 2M elements — only catches vocab projections.
-    if (d * n < 2_000_000) {
-        matmulRows(out, w, x, n, 0, d);
-        return;
+fn matmul(pool: ?*Pool, out: []f32, x: []const f32, w: []const f32, n: usize) void {
+    if (pool) |p| {
+        if (out.len * n >= pool_min_elements) return p.run(out, x, w, n);
     }
-
-    // Multithreaded: split rows across available cores
-    const n_threads = @min(std.Thread.getCpuCount() catch 1, 8);
-    if (n_threads <= 1) {
-        matmulRows(out, w, x, n, 0, d);
-        return;
-    }
-
-    const rows_per_thread = d / n_threads;
-    var threads: [8]std.Thread = undefined;
-    var spawned: usize = 0;
-
-    for (0..n_threads) |t| {
-        const start = t * rows_per_thread;
-        const end = if (t == n_threads - 1) d else (t + 1) * rows_per_thread;
-        if (start >= end) continue;
-
-        threads[t] = std.Thread.spawn(.{}, matmulWorker, .{MatmulWork{
-            .out = out,
-            .w = w,
-            .x = x,
-            .n = n,
-            .start_row = start,
-            .end_row = end,
-        }}) catch {
-            // Fallback: do this chunk on current thread
-            matmulWorker(.{ .out = out, .w = w, .x = x, .n = n, .start_row = start, .end_row = end });
-            continue;
-        };
-        spawned += 1;
-    }
-
-    for (0..spawned) |t| threads[t].join();
+    matmulRows(out, w, x, n, 0, out.len);
 }
 
 /// Quantized weight storage — raw bytes + metadata for native quantized matmul.
@@ -412,9 +459,9 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
         rmsNorm(state.xb, state.x, weights.rms_att_weight[l * dim .. (l + 1) * dim]);
 
         // QKV projections
-        matmul(state.q, state.xb, weights.wq[l * dim * dim ..], dim);
-        matmul(state.k, state.xb, weights.wk[l * dim * kv_dim ..], dim);
-        matmul(state.v, state.xb, weights.wv[l * dim * kv_dim ..], dim);
+        matmul(state.pool, state.q, state.xb, weights.wq[l * dim * dim ..], dim);
+        matmul(state.pool, state.k, state.xb, weights.wk[l * dim * kv_dim ..], dim);
+        matmul(state.pool, state.v, state.xb, weights.wv[l * dim * kv_dim ..], dim);
 
         // RoPE
         for (0..n_heads) |h| {
@@ -480,20 +527,20 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
         }
 
         // Output projection + residual
-        matmul(state.xb2, state.xb, weights.wo[l * dim * dim ..], dim);
+        matmul(state.pool, state.xb2, state.xb, weights.wo[l * dim * dim ..], dim);
         for (0..dim) |i| state.x[i] += state.xb2[i];
 
         // FFN
         rmsNorm(state.xb, state.x, weights.rms_ffn_weight[l * dim .. (l + 1) * dim]);
-        matmul(state.hb, state.xb, weights.w1[l * hidden_dim * dim ..], dim);
-        matmul(state.hb2, state.xb, weights.w3[l * hidden_dim * dim ..], dim);
+        matmul(state.pool, state.hb, state.xb, weights.w1[l * hidden_dim * dim ..], dim);
+        matmul(state.pool, state.hb2, state.xb, weights.w3[l * hidden_dim * dim ..], dim);
 
         // SwiGLU
         for (0..hidden_dim) |i| {
             state.hb[i] = state.hb[i] * (1.0 / (1.0 + @exp(-state.hb[i]))) * state.hb2[i];
         }
 
-        matmul(state.xb, state.hb, weights.w2[l * dim * hidden_dim ..], hidden_dim);
+        matmul(state.pool, state.xb, state.hb, weights.w2[l * dim * hidden_dim ..], hidden_dim);
         for (0..dim) |i| state.x[i] += state.xb[i];
     }
 
@@ -501,7 +548,7 @@ pub fn forward(config: Config, weights: *const Weights, state: *RunState, token:
     rmsNorm(state.x, state.x, weights.rms_final_weight);
 
     // Classifier
-    matmul(state.logits, state.x, weights.wcls, dim);
+    matmul(state.pool, state.logits, state.x, weights.wcls, dim);
 }
 
 /// INT8 weight set — requantized from f32 for fast inference.
@@ -795,7 +842,7 @@ pub fn forwardQuantized(
     if (qw.raw_wcls) |raw| {
         matmulRaw(state.logits, state.x, raw, qw.wcls_cols, qw.wcls_type);
     } else {
-        matmul(state.logits, state.x, weights.wcls, dim);
+        matmul(state.pool, state.logits, state.x, weights.wcls, dim);
     }
 }
 
@@ -1905,5 +1952,25 @@ test "matmulRows and addScaled match the plain loops at awkward sizes" {
             }
             for (0..n) |j| try std.testing.expectApproxEqAbs(x[j] + 0.25 * w[j], acc[j], 1e-6);
         }
+    }
+}
+
+test "pool matmul matches single thread across many jobs" {
+    const n = 288;
+    const d = 147; // not a multiple of the chunk size
+    var w: [d * n]f32 = undefined;
+    var x: [n]f32 = undefined;
+    var a: [d]f32 = undefined;
+    var b: [d]f32 = undefined;
+    for (&w, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 13)) * 0.25 - 1;
+    for (&x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.5 - 1;
+    var pool: Pool = .{};
+    pool.start(4);
+    defer pool.deinit();
+    for (0..2000) |job| {
+        x[job % n] += 0.5;
+        matmul(null, &a, &x, &w, n);
+        matmul(&pool, &b, &x, &w, n);
+        try std.testing.expectEqualSlices(f32, &a, &b);
     }
 }
